@@ -281,6 +281,11 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
 
     var selection: SelectionService!
     private var scroller: NSScroller!
+
+    /// Access to the selection service, so host applications can inspect the
+    /// active selection (state, buffer-coordinate endpoints), clear it, or set
+    /// one programmatically through SelectionService's own public API.
+    public var selectionService: SelectionService { selection }
     
     // Attribute dictionary, maps a console attribute (color, flags) to the corresponding dictionary
     // of attributes for an NSAttributedString
