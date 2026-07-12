@@ -34,8 +34,13 @@ final class SearchService {
     */
     func invalidate () {
         lineCache.invalidate()
-        lastResult = nil
-        lastSelection = nil
+        // Keep lastResult/lastSelection: they only serve as the "continue from
+        // here" anchor for findNext/findPrevious. Streaming output invalidates
+        // the line cache constantly (feedPrepare on every PTY chunk, e.g. a
+        // prompt clock redraw); dropping the anchor here made every findNext
+        // restart from the top, so search navigation appeared dead in any
+        // live terminal. Anchors may drift when content scrolls; that is a
+        // benign approximation. reset() still clears them explicitly.
     }
 
     func reset () {

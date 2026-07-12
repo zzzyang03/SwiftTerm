@@ -2265,8 +2265,11 @@ extension TerminalView {
     func feedPrepare()
     {
         search.invalidate()
-        // Preserve manual selection while output is streaming when mouse reporting is disabled.
-        if allowMouseReporting {
+        // Preserve manual selection while output is streaming when mouse
+        // reporting is disabled, and preserve the search-owned selection while
+        // a search session is active (lastResult != nil): clearing it on every
+        // PTY chunk hid the match highlight and broke find-next anchoring.
+        if allowMouseReporting && search.lastResult == nil {
             selection.active = false
         }
         startDisplayUpdates()

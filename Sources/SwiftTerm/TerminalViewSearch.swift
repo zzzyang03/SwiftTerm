@@ -21,7 +21,11 @@ extension TerminalView {
             return false
         }
 
-        search.updateLastSelection(currentSearchSelection(selection))
+        if let current = currentSearchSelection(selection) {
+            search.updateLastSelection(current)
+        }
+        // else: keep the service-held anchor — the visible selection may have
+        // been cleared by streaming output (feedPrepare), not by the user.
         if let result = search.findNext(term: term, options: options) {
             return applySearchResult(result, selection: selection, scrollToResult: scrollToResult)
         }
@@ -42,7 +46,9 @@ extension TerminalView {
             return false
         }
 
-        search.updateLastSelection(currentSearchSelection(selection))
+        if let current = currentSearchSelection(selection) {
+            search.updateLastSelection(current)
+        }
         if let result = search.findPrevious(term: term, options: options) {
             return applySearchResult(result, selection: selection, scrollToResult: scrollToResult)
         }
