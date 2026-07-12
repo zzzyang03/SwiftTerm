@@ -72,6 +72,19 @@ struct ViewLineSegment {
     }
 }
 
+/// A single-cell grapheme cluster that CoreText shapes into more than one
+/// glyph (base + zero-advance combining marks without a precomposed form,
+/// e.g. "ê" + U+0304). The grid-aligned drawing loop assumes one glyph per
+/// cell, so these cells are drawn out-of-band with their own CTLine.
+/// Narrow fix for https://github.com/migueldeicaza/SwiftTerm/issues/312.
+struct CombiningOverlayRenderItem {
+    let column: Int
+    let columnWidth: Int
+    let text: String
+    let font: TTFont
+    let foregroundColor: TTColor
+}
+
 // Holds the information used to render a line
 struct ViewLineInfo {
     // Contains the generated segments for this line
@@ -81,6 +94,7 @@ struct ViewLineInfo {
     var kittyPlaceholders: [KittyPlaceholderCell]
     var blockElements: [BlockElementRenderItem]
     var boxDrawings: [BoxDrawingRenderItem]
+    var combiningOverlays: [CombiningOverlayRenderItem] = []
 }
 
 /// How to place a single glyph within its `columnWidth`-cell slot.
@@ -681,10 +695,66 @@ extension TerminalView {
         }
     }
     
+    /// Narrow fix for https://github.com/migueldeicaza/SwiftTerm/issues/312:
+    /// detects a grapheme cluster that CoreText must shape into more than one
+    /// glyph for a single terminal cell. That breaks the "one glyph per cell"
+    /// assumption of the grid-aligned drawing loop, which would push the
+    /// combining mark's glyph one cell to the right.
+    ///
+    /// Criteria: the cluster contains a combining (nonspacing/enclosing) mark
+    /// — variation selectors excluded, they are handled by the emoji /
+    /// text-presentation logic — and NFC cannot fold it into a single scalar
+    /// (no precomposed form, e.g. "ê" + U+0304). Multi-scalar clusters without
+    /// combining marks (emoji ZWJ/VS16 sequences, flags, ...) are left to the
+    /// existing path.
+    ///
+    /// Clusters containing VS16 (U+FE0F) always bail out: an emoji
+    /// presentation sequence — notably the keycaps "1️⃣" = "1" + VS16 +
+    /// U+20E3, whose U+20E3 is an enclosing mark that would otherwise match —
+    /// is shaped by CoreText into a single color-emoji ligature glyph, and
+    /// must stay on the main grid path so `glyphSlotFit` can center/downscale
+    /// it within its double-width slot.
+    static func clusterNeedsCombiningOverlay (_ character: Character) -> Bool
+    {
+        var hasCombiningMark = false
+        for scalar in character.unicodeScalars {
+            if scalar.value == 0xFE0F {
+                // VS16: emoji presentation sequence (e.g. keycap "1️⃣"),
+                // shaped as one color-emoji ligature — existing path handles
+                // it, including glyphSlotFit for double-width slots.
+                return false
+            }
+            let properties = scalar.properties
+            if properties.isVariationSelector {
+                continue
+            }
+            switch properties.generalCategory {
+            case .nonspacingMark, .enclosingMark:
+                hasCombiningMark = true
+            default:
+                break
+            }
+        }
+        guard hasCombiningMark else {
+            return false
+        }
+        // If NFC folds the cluster into one scalar (e.g. "e" + U+0301 → "é"),
+        // CoreText produces a single glyph and the fast path is correct.
+        return String(character).precomposedStringWithCanonicalMapping.unicodeScalars.count > 1
+    }
+
     //
     // Given a line of text with attributes, returns column-aware segments that can be drawn later.
     //
-    func buildAttributedString (row: Int, line: BufferLine, cols: Int) -> ViewLineInfo
+    // When `substituteCombiningOverlays` is true, cells whose cluster has no
+    // precomposed form (see `clusterNeedsCombiningOverlay`) are replaced by a
+    // space placeholder in the main string — keeping the glyph grid, the
+    // background, selection and underline rendering intact — and reported in
+    // `ViewLineInfo.combiningOverlays` for out-of-band drawing. Callers that
+    // do not draw the overlays (Metal renderer, accessibility) must leave it
+    // false to receive the full text. Narrow fix for issue #312.
+    //
+    func buildAttributedString (row: Int, line: BufferLine, cols: Int, substituteCombiningOverlays: Bool = false) -> ViewLineInfo
     {
         var segments: [ViewLineSegment] = []
         let selectionColumns = selectedColumnsRange(row: row, cols: cols)
@@ -695,6 +765,7 @@ extension TerminalView {
         var previousPlaceholderAttribute: Attribute?
         var blockElements: [BlockElementRenderItem] = []
         var boxDrawings: [BoxDrawingRenderItem] = []
+        var combiningOverlays: [CombiningOverlayRenderItem] = []
         
         // Batching state: accumulate consecutive characters with the same attributes
         var pendingText = ""
@@ -797,6 +868,22 @@ extension TerminalView {
                 builder?.append(text: " ", attributes: currentAttributes)
                 previousPlaceholder = placeholder
                 previousPlaceholderAttribute = attr
+            } else if substituteCombiningOverlays,
+                      character.unicodeScalars.count > 1,   // cheap gate: single-scalar cells are never affected
+                      Self.clusterNeedsCombiningOverlay(character) {
+                // Narrow fix for issue #312: a space placeholder keeps the
+                // one-glyph-per-cell grid (and background/selection/underline
+                // rendering) intact; the real cluster is drawn out-of-band.
+                pendingText.append(" ")
+                let fgColor = (currentAttributes[.foregroundColor] as? TTColor) ?? nativeForegroundColor
+                let font = (currentAttributes[.font] as? TTFont) ?? fontSet.normal
+                combiningOverlays.append(CombiningOverlayRenderItem(column: col,
+                                                                    columnWidth: width,
+                                                                    text: String(character),
+                                                                    font: font,
+                                                                    foregroundColor: fgColor))
+                previousPlaceholder = nil
+                previousPlaceholderAttribute = nil
             } else {
                 // Common path: just accumulate into the batch
                 pendingText.append(character)
@@ -821,7 +908,8 @@ extension TerminalView {
                             images: line.images,
                             kittyPlaceholders: kittyPlaceholders,
                             blockElements: blockElements,
-                            boxDrawings: boxDrawings)
+                            boxDrawings: boxDrawings,
+                            combiningOverlays: combiningOverlays)
     }
 
     func shouldUnderlineLink(row: Int, column: Int, width: Int, cell: CharData) -> Bool
@@ -1243,7 +1331,52 @@ extension TerminalView {
         context.restoreGState()
     }
 
-    
+    /// Narrow fix for issue #312: draws single-cell clusters that CoreText
+    /// shapes into multiple glyphs (base + zero-advance combining marks).
+    /// Each item gets its own CTLine holding only the cluster with its font
+    /// and foreground color — no underline/strikethrough, those were already
+    /// drawn for the placeholder cell by the main pass. The real CoreText
+    /// positions are honored, so the zero-advance marks stack on the base
+    /// glyph inside the cell; ink may slightly overflow the cell, like in
+    /// other terminals, so no clipping is applied.
+    private func drawCombiningOverlays (_ items: [CombiningOverlayRenderItem], lineOrigin: CGPoint, yOffset: CGFloat, in context: CGContext) {
+        for item in items {
+            let attributed = NSAttributedString(string: item.text,
+                                                attributes: [.font: item.font,
+                                                             .foregroundColor: item.foregroundColor])
+            let ctLine = CTLineCreateWithAttributedString(attributed)
+            guard let runs = CTLineGetGlyphRuns(ctLine) as? [CTRun] else {
+                continue
+            }
+            let cellOriginX = lineOrigin.x + CGFloat(item.column) * cellDimension.width
+            item.foregroundColor.setFill()
+            for run in runs {
+                let runGlyphsCount = CTRunGetGlyphCount(run)
+                if runGlyphsCount == 0 {
+                    continue
+                }
+                // Font fallback may substitute a different font per run.
+                let runAttributes = CTRunGetAttributes(run) as? [NSAttributedString.Key: Any] ?? [:]
+                let runFont = (runAttributes[.font] as? TTFont) ?? item.font
+
+                let runGlyphs = [CGGlyph](unsafeUninitializedCapacity: runGlyphsCount) { (bufferPointer, count) in
+                    CTRunGetGlyphs(run, CFRange(), bufferPointer.baseAddress!)
+                    count = runGlyphsCount
+                }
+                var positions = [CGPoint](repeating: .zero, count: runGlyphsCount)
+                CTRunGetPositions(run, CFRange(), &positions)
+                for i in 0..<runGlyphsCount {
+                    // Unlike the grid-aligned main loop, keep CoreText's real
+                    // x offsets: the combining marks carry zero advance and
+                    // must overlay the base glyph.
+                    positions[i].x += cellOriginX
+                    positions[i].y += lineOrigin.y + yOffset
+                }
+                CTFontDrawGlyphs(runFont, runGlyphs, positions, runGlyphsCount, context)
+            }
+        }
+    }
+
     // TODO: this should not render any lines outside the dirtyRect
     func drawTerminalContents (dirtyRect: TTRect, context: CGContext, bufferOffset: Int)
     {
@@ -1354,7 +1487,8 @@ extension TerminalView {
             } 
             #endif
             let line = displayBuffer.lines [row]
-            let lineInfo = buildAttributedString(row: row, line: line, cols: displayBuffer.cols)
+            let lineInfo = buildAttributedString(row: row, line: line, cols: displayBuffer.cols,
+                                                 substituteCombiningOverlays: true)
             let rowBase = lineOrigin.y + cellDimension.height
             var underTextImages: [AppleImage] = []
             var overTextKittyImages: [AppleImage] = []
@@ -1576,6 +1710,10 @@ extension TerminalView {
 
                     processedGlyphs += runGlyphsCount
                 }
+            }
+
+            if !lineInfo.combiningOverlays.isEmpty {
+                drawCombiningOverlays(lineInfo.combiningOverlays, lineOrigin: lineOrigin, yOffset: yOffset, in: context)
             }
 
             if !lineInfo.kittyPlaceholders.isEmpty {
